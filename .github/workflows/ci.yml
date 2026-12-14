@@ -1,0 +1,141 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Front end install, test and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: otterview-frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: otterview-frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Unit tests
+        run: npm test -- --watchAll=false
+        env:
+          CI: "true"
+      - name: Production build
+        run: npm run build
+        env:
+          CI: "true"
+
+  python:
+    name: Python checks and offline sentiment test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - name: Compile all Python files (the tweet grabbers need the X API, so they are not run)
+        run: python -m py_compile otterview.py TweetGrabbers/*.py demo/*.py
+      - name: Unit tests for the offline demo data builder
+        run: python -m unittest discover -s demo -v
+      - name: Lint the CloudFormation template (no deployment)
+        run: cfn-lint --non-zero-exit-code error ov_setup.yml
+
+  demo:
+    name: Demo with committed sample tweets
+    needs: [frontend, python]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: otterview-frontend/package-lock.json
+      - run: pip install -r requirements-dev.txt
+      - name: Score Data/demo offline and write the JSON the API used to return
+        id: score
+        run: |
+          python demo/build_demo_data.py \
+            --out otterview-frontend/public/demo-data.json \
+            --summary demo-summary.md | tee scores.txt
+          grep '^POS_PERCENT=' scores.txt >> "$GITHUB_OUTPUT"
+      - name: Build the front end against the demo data
+        working-directory: otterview-frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+        env:
+          CI: "true"
+          REACT_APP_ENV_API_URL: demo-data.json
+          REACT_APP_ENV_POS_PERCENT: ${{ steps.score.outputs.POS_PERCENT }}
+      - name: Serve the build
+        run: |
+          python -m http.server 8080 --bind 127.0.0.1 --directory otterview-frontend/build > server.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -fsS -o /dev/null http://127.0.0.1:8080/demo-data.json && exit 0
+            sleep 1
+          done
+          cat server.log
+          exit 1
+      - name: Take a screenshot with Playwright
+        run: |
+          npx --yes playwright@1.66.0 install --with-deps chromium
+          npx --yes playwright@1.66.0 screenshot \
+            --viewport-size=1280,800 \
+            --wait-for-selector="tbody tr" \
+            --timeout=30000 \
+            http://127.0.0.1:8080/ demo-screenshot.png
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: otterview-demo
+          path: |
+            demo-screenshot.png
+            demo-summary.md
+            otterview-frontend/public/demo-data.json
+          if-no-files-found: error
+      - name: Write the step summary
+        run: |
+          cat demo-summary.md >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo ""
+            echo "The front end was built with these scores, served from otterview-frontend/build,"
+            echo "and captured with Playwright. Download the otterview-demo artifact to see the screenshot."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  gitleaks:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download and verify gitleaks 8.30.1
+        run: |
+          curl -fsSLO https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_8.30.1_linux_x64.tar.gz" | sha256sum -c
+          tar -xzf gitleaks_8.30.1_linux_x64.tar.gz gitleaks
+      - name: Scan the full git history
+        run: ./gitleaks git --redact --no-banner .
